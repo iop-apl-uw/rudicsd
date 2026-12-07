@@ -216,8 +216,9 @@ static void cleanup(int exit_code)
     // reset owner & modes of the slave
     chmod(tty,0600); chown(tty,0,0);
 
-    // reset owner & modes of the master
-    *p='p'; chmod(tty,0666); chown(tty,0,0);
+    // (A BSD-style pty master /dev/ptyXX was reset here; with Unix98 ptys
+    // there is no master device node, and the old code made the /dev/pts/N
+    // slave world-writable instead.)
 
     // get the current time
     time_t T=time(NULL);
@@ -317,13 +318,13 @@ void login(void)
         }
     }
 
-    sysmsg("%s: launching %s",ptsname(STDIN_FILENO),logincmd);
+    sysmsg("%s: launching %s",tty,logincmd);
    
     // execute the login command 
     execl(logincmd,logincmd,(char *)NULL);
 
     // login failed - make a syslog entry
-    sysmsg("%s: can't exec %s: %s",ptsname(STDIN_FILENO),logincmd,strerror(errno));
+    sysmsg("%s: can't exec %s: %s",tty,logincmd,strerror(errno));
 
     // kill the child
     exit(EXIT_FAILURE);
@@ -354,7 +355,7 @@ static void metachar(unsigned char c,utsname *uts)
         break;
     }
 
-    case 'l': {printf("%s",ptsname(STDIN_FILENO)); break;}
+    case 'l': {printf("%s",strncmp(tty,_PATH_DEV,sizeof(_PATH_DEV)-1) ? tty : tty+sizeof(_PATH_DEV)-1); break;}
     case 'u':
     case 'U':
     {
@@ -452,7 +453,8 @@ void rudicsd(int mfd, int child_pid)
                 // Get more fine grained here: 0 is end of file
                 // Negative is error - EAGAIN was seen once - retry?
                 if (n<=0) {
-                    save_errno = errno;
+                    // errno is only meaningful for a read error, not end of file
+                    save_errno = n < 0 ? errno : 0;
                     save_ret = n;
                     goto SOCKET_READ_ERROR;
                     break;
@@ -554,7 +556,7 @@ SOCKET_READ_ERROR:
 
     // Signal the login process - should never get here, unless the 
     // search for the login shell fails
-    sysmsg("Sending sighup to child (login process) pid %d", shell_pid);
+    sysmsg("Sending sighup to child (login process) pid %d", child_pid);
     kill(child_pid, SIGHUP);
    
     // Wait for the child to shutdown
@@ -677,18 +679,33 @@ find_child(int ppid, char *child_name)
                 int t_ppid;
                 FILE *fi;
 
-                sprintf(dir_buffer, "/proc/%d/stat", pid);
-                    
+                char line[512];
+
+                snprintf(dir_buffer, sizeof(dir_buffer), "/proc/%d/stat", pid);
+
+                // The command name is in parentheses and can contain spaces
+                // and ')' (e.g. "(tmux: client)"), so take the name up to the
+                // last ')' and read the state and ppid after it.  Never write
+                // to stderr here: under xinetd it is the client socket, which
+                // may already be closed (SIGPIPE would kill rudicsd).
                 if((fi = fopen(dir_buffer, "r")) != NULL) {
-                    if(fscanf(fi, "%*d %s %*c %d", child_name, &t_ppid) == 2) {
+                    char *open_p, *close_p;
+                    bool got_line = fgets(line, sizeof(line), fi) != NULL;
+                    fclose(fi);
+                    if(got_line
+                       && (open_p = strchr(line, '(')) != NULL
+                       && (close_p = strrchr(line, ')')) != NULL
+                       && close_p > open_p
+                       && sscanf(close_p + 1, " %*c %d", &t_ppid) == 1) {
                         if(t_ppid == ppid) {
+                            int len = close_p - open_p - 1;
+                            if(len > 63) len = 63;
+                            memcpy(child_name, open_p + 1, len);
+                            child_name[len] = '\0';
+                            closedir(d);
                             return pid;
                         }
-                        //printf("%d %d %s\n", pid, t_ppid, parent_name);
-                    } else {
-                        fprintf(stderr, "Could not process %s\n", dir_buffer);
                     }
-                    fclose(fi);
                 }
             }
         }

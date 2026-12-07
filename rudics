@@ -1,0 +1,13 @@
+# default: on
+# description: The rudics server serves Iridium rudics sessions; it uses
+#       unencrypted username/password pairs for authentication.
+service rudics
+{
+        flags           = REUSE
+        socket_type     = stream
+        wait            = no
+        user            = root
+        server          = /usr/local/bin/rudicsd
+        log_on_failure  += USERID
+        disable         = no
+}

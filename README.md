@@ -46,12 +46,62 @@ where 11113 is the port number you provided to Iridium
    Then restart xinetd:
        systemctl restart xinetd.service
 
-6) To test that your basestation machine will accept a RUDICS
+   For a test machine that should only accept connections from itself
+   (e.g. a glider simulator bridged to rudicsd over localhost), add these
+   two lines to the service block in /etc/xinetd.d/rudics before
+   restarting xinetd:
+
+        bind            = 127.0.0.1
+        only_from       = 127.0.0.1
+
+6) Set up logging (see [Logging](#logging) below).
+
+7) To test that your basestation machine will accept a RUDICS
 connection, from the basestation issue the command:
 
 	 telnet localhost 11113
 
-You should get a login prompt.
+You should get a login prompt, and the connection should appear in
+/var/log/rudics.log.
+
+## Logging
+
+rudicsd does not write /var/log/rudics.log itself.  It sends its
+messages to syslog with facility local0, so rsyslog needs a rule to put
+them in that file.  Without the rule they end up in /var/log/syslog.
+
+1) Create /etc/rsyslog.d/30-rudics.conf containing:
+
+        local0.*    /var/log/rudics.log
+        & stop
+
+   `& stop` keeps the messages out of /var/log/syslog; leave it out to
+   log to both.  The file must sort before 50-default.conf.  Check that
+   nothing else on the machine uses local0 (`grep -r local0
+   /etc/rsyslog.conf /etc/rsyslog.d`).  Then restart rsyslog:
+
+        systemctl restart rsyslog.service
+
+   /var/log/rudics.log is created with the first message.
+
+2) Create /etc/logrotate.d/rudics containing:
+
+        /var/log/rudics.log
+        {
+                rotate 12
+                monthly
+                missingok
+                notifempty
+                compress
+                delaycompress
+                postrotate
+                        /usr/lib/rsyslog/rsyslog-rotate
+                endscript
+        }
+
+   This keeps a year of logs.  The postrotate step tells rsyslog to
+   reopen the file.  Check the file with `logrotate -d
+   /etc/logrotate.d/rudics`.
 
 ## Operation
 
