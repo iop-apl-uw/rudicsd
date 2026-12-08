@@ -10,4 +10,9 @@ service rudics
         server          = /usr/local/bin/rudicsd
         log_on_failure  += USERID
         disable         = no
+        # START and EXIT lines (rudicsd's pid, exit status, duration) go to
+        # rudics.log with rudicsd's own; without log_type xinetd logs nothing
+        # here if xinetd.conf's defaults set none
+        log_type        = SYSLOG local0 info
+        log_on_success  += PID EXIT DURATION
 }

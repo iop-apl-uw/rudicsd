@@ -117,6 +117,19 @@ them in that file.  Without the rule they end up in /var/log/syslog.
    reopen the file.  Check the file with `logrotate -d
    /etc/logrotate.d/rudics`.
 
+3) The supplied 'rudics' xinetd file also sends xinetd's own lines for
+   each connection to local0, so they land in /var/log/rudics.log too:
+
+        xinetd[812]: START: rudics pid=4710
+        xinetd[812]: EXIT: rudics status=0 pid=4710 duration=312(sec)
+
+   The pid is rudicsd's, the same pid as on that connection's rudicsd
+   lines.  status is rudicsd's exit status: 1 when the orphan timer, a
+   SIGHUP or an error ended the call, 0 for every other ending.  xinetd
+   needs the `log_type` line: when its defaults set none, as
+   on Ubuntu, it logs nothing for the service.  After changing the
+   file, reload xinetd (`systemctl reload xinetd`).
+
 ## Operation
 
 In order to use RUDICS, the Seaglider must be configured to call the

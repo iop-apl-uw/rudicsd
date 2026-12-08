@@ -25,6 +25,12 @@ version numbers yet, so entries are dated.
   signal (`Child 4711 exited (status 0)`, `Child 4711 killed by Hangup
   (1)`), replacing `Child signaled: Child exited (17)`, which named the
   SIGCHLD that reported it.
+- The xinetd service file `rudics` logs xinetd's own START and EXIT lines
+  for each connection to local0, so they reach /var/log/rudics.log:
+  `START: rudics pid=4710` and `EXIT: rudics status=0 pid=4710
+  duration=312(sec)`, where the pid is rudicsd's.  It needs `log_type`:
+  Ubuntu's xinetd.conf sets no default, and without one xinetd logged
+  nothing for the service.
 
 ### Changed
 
