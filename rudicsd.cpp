@@ -37,6 +37,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/param.h>
+#include <pwd.h>
 #include "poll.h"
 
 // STL list-based queues are used as FIFOs in rudicsd()
@@ -66,6 +67,7 @@ static void sighup(int signo);
 static void syserr(const char *fmt, ...);
 static void sysmsg(const char *fmt, ...);
 static int find_child(int ppid, char *child_name);
+static void check_login_user(void);
 
 // static data objects
 static const char *logincmd = "/bin/login";
@@ -76,6 +78,8 @@ static time_t RudicsdTimeout=900L;
 static bool RudicsLog=true;
 static struct sockaddr_in host;
 static char hostaddr[128];
+// who /bin/login authenticated, found from the owner of the pty slave
+static char LoginUser[64] = "";
 
 /*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  * $Id: rudicsd.cpp,v 0.3 2006/05/21 17:31:08 swift Exp swift $
@@ -201,6 +205,29 @@ int main(int argc, char **argv)
 }
 
 /*------------------------------------------------------------------------*/
+/* log the user once /bin/login has authenticated one                     */
+/*------------------------------------------------------------------------*/
+/* forkpty() leaves the slave owned by rudicsd's own uid (root under      */
+/* xinetd).  After the password is accepted, /bin/login chowns the slave  */
+/* to the user before starting the shell, so a change of owner marks the  */
+/* login.  The shell's prompt follows, which wakes the relay loop that    */
+/* calls this.  Logged once; cleanup() repeats the user at shutdown.      */
+static void check_login_user(void)
+{
+    struct stat st;
+
+    if (stat(tty,&st) < 0 || st.st_uid == getuid()) return;
+
+    struct passwd *pw = getpwuid(st.st_uid);
+    if (pw) snprintf(LoginUser,sizeof(LoginUser),"%s",pw->pw_name);
+    else    snprintf(LoginUser,sizeof(LoginUser),"uid%u",(unsigned)st.st_uid);
+
+    time_t T=time(NULL);
+    sysmsg("%s: user %s logged in (uid %u) UnixEpoch: %lds",
+           tty,LoginUser,(unsigned)st.st_uid,T);
+}
+
+/*------------------------------------------------------------------------*/
 /* function to clean-up before shutting down the rudics server            */
 /*------------------------------------------------------------------------*/
 static void cleanup(int exit_code)
@@ -224,8 +251,9 @@ static void cleanup(int exit_code)
     time_t T=time(NULL);
 
     // make a syslog entry
-    sysmsg("Rudics daemon shutdown[%s]: UnixEpoch: %lds "
-           "Duration: %0.0fs",hostaddr,T,difftime(T,To));
+    sysmsg("Rudics daemon shutdown[%s]: User: %s UnixEpoch: %lds "
+           "Duration: %0.0fs",hostaddr,LoginUser[0] ? LoginUser : "(none)",
+           T,difftime(T,To));
 
     exit(exit_code);
 }
@@ -318,7 +346,6 @@ void login(void)
         }
     }
 
-    sysmsg("%s: launching %s",tty,logincmd);
    
     // execute the login command 
     execl(logincmd,logincmd,(char *)NULL);
@@ -411,6 +438,12 @@ void rudicsd(int mfd, int child_pid)
     // make a syslog entry that a rudics connection is initated 
     To=time(NULL); sysmsg("Rudics connection initiated[%s]:  "
                           "UnixEpoch: %lds",hostaddr,To);
+
+    // logged here rather than in the child so the line carries rudicsd's
+    // pid like the rest of the connection; the child's pid becomes
+    // /bin/login's on exec, which ties this connection to login's own
+    // entries in the auth log
+    sysmsg("%s: launching %s (pid %d)",tty,logincmd,child_pid);
    
     while (1)
     {
@@ -440,6 +473,9 @@ void rudicsd(int mfd, int child_pid)
 
         default:
         {
+            // note the user once /bin/login has accepted the password
+            if (!LoginUser[0]) check_login_user();
+
             // check if input is ready at the socket
             if (FD_ISSET(rfd,&rbits))
             {

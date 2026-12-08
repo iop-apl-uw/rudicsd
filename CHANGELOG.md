@@ -4,6 +4,33 @@ Notable changes to rudicsd.  The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).  rudicsd has no
 version numbers yet, so entries are dated.
 
+## 2026-12-08
+
+### Added
+
+- rudicsd logs the user once `/bin/login` accepts a password
+  (`/dev/pts/N: user sg090 logged in (uid 1001) UnixEpoch: ...`), and the
+  shutdown line gives it too (`User: sg090`, or `User: (none)` when no
+  login succeeded).  It reads the user from the owner of the session's
+  pty, which `/bin/login` changes before starting the shell.  With the
+  pid that syslog puts on every line, this ties a connection to a glider
+  on a basestation that serves several.
+
+### Changed
+
+- The `launching /bin/login` line is now logged by rudicsd itself, so it
+  carries the same pid as the rest of the connection's lines, and it
+  gives the login process's pid as data (`(pid N)`) for matching login's
+  own entries in the auth log.
+
+### Documentation
+
+- README: make `/var/log/rudics.log` readable by all (mode 0644), so
+  basestation processing can match connections to glider sessions on a
+  basestation serving several gliders and groups.
+- README: the suggested rsyslog rule no longer has `& stop`, so the
+  messages reach /var/log/syslog as well as /var/log/rudics.log.
+
 ## 2026-12-07
 
 ### Fixed

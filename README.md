@@ -72,17 +72,31 @@ them in that file.  Without the rule they end up in /var/log/syslog.
 
 1) Create /etc/rsyslog.d/30-rudics.conf containing:
 
-        local0.*    /var/log/rudics.log
-        & stop
+        local0.*    action(type="omfile" file="/var/log/rudics.log"
+                           fileCreateMode="0644")
 
-   `& stop` keeps the messages out of /var/log/syslog; leave it out to
-   log to both.  The file must sort before 50-default.conf.  Check that
-   nothing else on the machine uses local0 (`grep -r local0
+   The messages also still go to /var/log/syslog, next to login's and
+   the rest of the system's, which helps when chasing a problem.  To keep
+   them out of /var/log/syslog, add a line `& stop` after the rule; the
+   file must then sort before 50-default.conf.  Either way the systemd
+   journal has them (`journalctl -t rudicsd`).  Check that nothing else
+   on the machine uses local0 (`grep -r local0
    /etc/rsyslog.conf /etc/rsyslog.d`).  Then restart rsyslog:
 
         systemctl restart rsyslog.service
 
    /var/log/rudics.log is created with the first message.
+
+   fileCreateMode 0644 lets anyone read the log, so basestation
+   processing, which runs as the glider users, can match connections to
+   glider sessions on a basestation serving several gliders and groups.
+   The log adds little to what `who` and `last` already show any user:
+   each connection's address, pty, login user and times.  Leave
+   fileCreateMode out to keep the system default (group `adm`, 0640).
+   rsyslog sets the mode only when it creates the file (including after
+   each rotation), so fix a file that already exists:
+
+        chmod 0644 /var/log/rudics.log
 
 2) Create /etc/logrotate.d/rudics containing:
 
