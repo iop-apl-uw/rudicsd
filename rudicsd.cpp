@@ -80,6 +80,16 @@ static struct sockaddr_in host;
 static char hostaddr[128];
 // who /bin/login authenticated, found from the owner of the pty slave
 static char LoginUser[64] = "";
+// how the connection ended, for the shutdown line; the first reason set wins
+// (a hangup is followed by the shell exiting, which is not a logout)
+static const char *EndReason = NULL;
+// bytes relayed: received from the client (glider) and sent to it
+static unsigned long BytesReceived = 0, BytesSent = 0;
+
+static void set_end_reason(const char *reason)
+{
+    if (!EndReason) EndReason = reason;
+}
 
 /*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  * $Id: rudicsd.cpp,v 0.3 2006/05/21 17:31:08 swift Exp swift $
@@ -129,7 +139,9 @@ int main(int argc, char **argv)
     // circulate through the command line arguements
     for (opterr=0; (opt=getopt(argc,argv,"?hit:n:"))!=EOF;)
     {
-      printf("opt (%d)\n", opt);
+      // not printf: under xinetd stdout is the client socket, and any bytes
+      // before the login banner can upset the glider's login handshake
+      sysmsg("option -%c", opt);
       switch (opt)
         {
             // check for usage query
@@ -251,9 +263,10 @@ static void cleanup(int exit_code)
     time_t T=time(NULL);
 
     // make a syslog entry
-    sysmsg("Rudics daemon shutdown[%s]: User: %s UnixEpoch: %lds "
-           "Duration: %0.0fs",hostaddr,LoginUser[0] ? LoginUser : "(none)",
-           T,difftime(T,To));
+    sysmsg("Rudics daemon shutdown[%s]: User: %s Ended: %s UnixEpoch: %lds "
+           "Duration: %0.0fs Received: %lu bytes Sent: %lu bytes",hostaddr,
+           LoginUser[0] ? LoginUser : "(none)",EndReason ? EndReason : "unknown",
+           T,difftime(T,To),BytesReceived,BytesSent);
 
     exit(exit_code);
 }
@@ -492,11 +505,13 @@ void rudicsd(int mfd, int child_pid)
                     // errno is only meaningful for a read error, not end of file
                     save_errno = n < 0 ? errno : 0;
                     save_ret = n;
+                    set_end_reason(n < 0 ? "socket error" : "hangup");
                     goto SOCKET_READ_ERROR;
                     break;
                 }
 
                 // add the bytes to the FIFO
+                BytesReceived += n;
                 for (int i=0; i<n; i++) RemToLoc.push(buf[i]);
 
                 // indicate that bytes should be written to the pseudo-tty
@@ -546,7 +561,7 @@ void rudicsd(int mfd, int child_pid)
                     byte = LocToRem.front();
 
                     // write the byte to the socket
-                    if (write(rfd,&byte,1)>0) LocToRem.pop(); else break;
+                    if (write(rfd,&byte,1)>0) {LocToRem.pop(); BytesSent++;} else break;
                 }
             }
         }
@@ -620,6 +635,7 @@ SOCKET_READ_ERROR:
 static void sighup(int signo)
 {
     // make a syslog entry and crash out
+    set_end_reason("sighup");
     syserr("WARNING - SIGHUP sent");
 }
 
@@ -629,6 +645,7 @@ static void sighup(int signo)
 static void sigalrm(int signo)
 {
     // make a syslog entry and crash out
+    set_end_reason("timeout");
     syserr("WARNING - timeout reached - terminating (orphan?)"
            "iridium connection.\n");
 }
@@ -639,9 +656,22 @@ static void sigalrm(int signo)
 static void sigchld(int signo)
 {
     // clean up after the child committed suicide
-    int status; wait(&status);
+    int status = 0; pid_t pid = wait(&status);
 
-    sysmsg("Child signaled: %s (%d)", strsignal(signo), signo);
+    // the shell (and so /bin/login) exited: the glider logged out, unless a
+    // hangup already ended the connection
+    set_end_reason("logout");
+
+    if (pid < 0 && errno == ECHILD)
+        sysmsg("Child exited (already reaped after the hangup)");
+    else if (pid < 0)
+        sysmsg("Child exited, but wait() failed: errno (%d) %s", errno, strerror(errno));
+    else if (WIFEXITED(status))
+        sysmsg("Child %d exited (status %d)", pid, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        sysmsg("Child %d killed by %s (%d)", pid, strsignal(WTERMSIG(status)), WTERMSIG(status));
+    else
+        sysmsg("Child %d ended (wait status 0x%x)", pid, status);
 
     // shutdown, clean-up and kill the server
     cleanup(0);
@@ -667,6 +697,7 @@ static void syserr(const char *fmt, ...)
 {
     va_list va_alist;
 
+    set_end_reason("error");
     if (RudicsLog)
     {
         va_start(va_alist, fmt);
@@ -680,7 +711,7 @@ static void syserr(const char *fmt, ...)
 }
 
 /*------------------------------------------------------------------------*/
-/* output error messages via the syslog facility                          */
+/* output informational messages via the syslog facility                  */
 /*------------------------------------------------------------------------*/
 static void sysmsg(const char *fmt, ...)
 {
@@ -690,7 +721,7 @@ static void sysmsg(const char *fmt, ...)
     {
         va_start(va_alist, fmt);
         openlog(progname, LOG_PID, LOG_LOCAL0);
-        vsyslog(LOG_ERR, fmt, va_alist);
+        vsyslog(LOG_INFO, fmt, va_alist);
         closelog();
         va_end(va_alist);
     } 

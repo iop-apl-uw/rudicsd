@@ -15,9 +15,25 @@ version numbers yet, so entries are dated.
   pty, which `/bin/login` changes before starting the shell.  With the
   pid that syslog puts on every line, this ties a connection to a glider
   on a basestation that serves several.
+- The shutdown line says how the connection ended and how much it carried:
+  `Ended: logout` (the shell exited), `hangup` (the client closed the
+  connection), `socket error`, `timeout` (the orphan timer), `sighup` or
+  `error`, then `Received: N bytes Sent: M bytes` (from and to the client).
+  For example `Rudics daemon shutdown[...]: User: sg090 Ended: logout
+  UnixEpoch: ... Duration: 312s Received: 48211 bytes Sent: 1702 bytes`.
+- When the login process ends, the log gives its pid and exit status or
+  signal (`Child 4711 exited (status 0)`, `Child 4711 killed by Hangup
+  (1)`), replacing `Child signaled: Child exited (17)`, which named the
+  SIGCHLD that reported it.
 
 ### Changed
 
+- Messages are logged at syslog priority info (`local0.info`), and only
+  errors that end rudicsd at err; everything was err before.  An rsyslog
+  rule for `local0.*` is unaffected.
+- Command-line options are logged (`option -t`) rather than printed:
+  under xinetd stdout is the client's connection, so the old echo would
+  have sent `opt (116)` to the glider ahead of the login banner.
 - The `launching /bin/login` line is now logged by rudicsd itself, so it
   carries the same pid as the rest of the connection's lines, and it
   gives the login process's pid as data (`(pid N)`) for matching login's
