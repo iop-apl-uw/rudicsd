@@ -98,6 +98,8 @@ static volatile sig_atomic_t GotSigchld = 0, GotSigalrm = 0, GotSighup = 0;
 
 static void log_child_status(pid_t pid, int status);
 static void handle_pending_signals(pid_t child_pid);
+static bool child_running(pid_t pid);
+static void log_pty_reset(struct timespec &since, bool &logged);
 
 /*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  * $Id: rudicsd.cpp,v 0.3 2006/05/21 17:31:08 swift Exp swift $
@@ -476,10 +478,24 @@ void rudicsd(int mfd, int child_pid)
     sigaddset(&blocked,SIGCHLD); sigaddset(&blocked,SIGALRM); sigaddset(&blocked,SIGHUP);
     sigprocmask(SIG_BLOCK,&blocked,&waitmask);
 
-    // false once the shell side of the pty is gone (read gives EOF or EIO):
-    // it then stays "readable" for good, so it is no longer polled, and the
-    // loop waits for the SIGCHLD that follows instead of spinning
+    // false once the shell side of the pty is gone (read gives EOF or EIO
+    // after /bin/login has exited): it then stays "readable" for good, so it
+    // is no longer polled, and the loop waits for the SIGCHLD that follows
+    // instead of spinning
     bool pty_open = true;
+
+    // true while the pty reads or writes EIO (or reads EOF) before anyone
+    // has logged in and /bin/login is still running.  login calls vhangup()
+    // and reopens the pty while it sets up the terminal, and the master
+    // reads EIO for that moment; the pty is then left out of pselect() and
+    // retried after a short timeout, with the client's bytes kept queued.
+    // Treating that EIO as the end of the shell lost the login prompt and
+    // the client's input for the call.
+    // It is logged once, when the pty works again, with how long it read
+    // EIO; an EIO followed by login exiting (e.g. its own timeout) is not.
+    bool pty_wait = false, pty_reset_logged = false;
+    struct timespec pty_eio_since = {0, 0};
+    const struct timespec pty_retry = {0, 100000000L};   // 100 ms
 
     while (1)
     {
@@ -492,11 +508,11 @@ void rudicsd(int mfd, int child_pid)
 
         // these conditionals keep the FIFOs from becoming larger than 1024 bytes
         if (!pty_open) while (!RemToLoc.empty()) RemToLoc.pop();
-        if (!RemToLoc.empty()) FD_SET(mfd,&wbits); else FD_SET(rfd,&rbits);
-        if (!LocToRem.empty()) FD_SET(rfd,&wbits); else if (pty_open) FD_SET(mfd,&rbits);
+        if (RemToLoc.empty()) FD_SET(rfd,&rbits); else if (!pty_wait) FD_SET(mfd,&wbits);
+        if (!LocToRem.empty()) FD_SET(rfd,&wbits); else if (pty_open && !pty_wait) FD_SET(mfd,&rbits);
 
         // multiplexed input model
-        switch (pselect(mfd+1,&rbits,&wbits,NULL,NULL,&waitmask))
+        switch (pselect(mfd+1,&rbits,&wbits,NULL,pty_wait ? &pty_retry : NULL,&waitmask))
         {
             // exceptional conditions
         case -1:
@@ -509,8 +525,8 @@ void rudicsd(int mfd, int child_pid)
                    errno,strerror(errno));
         }
 
-        // this shouldn't happen because select() uses a blocking model
-        case  0: {sleep(5); continue;}
+        // timed out: only when waiting to retry the pty
+        case  0: {if (pty_wait) pty_wait = false; else sleep(5); continue;}
 
         default:
         {
@@ -555,8 +571,18 @@ void rudicsd(int mfd, int child_pid)
                     // get the next byte from the FIFO
                     byte = RemToLoc.front();
 
-                    // write the byte to the pseudo-tty
-                    if (write(mfd,&byte,1)>0) {RemToLoc.pop();} else break;
+                    // write the byte to the pseudo-tty; on EIO while login
+                    // is still running, keep it queued and retry later
+                    if (write(mfd,&byte,1)>0) {
+                        RemToLoc.pop();
+                        log_pty_reset(pty_eio_since, pty_reset_logged);
+                        continue;
+                    }
+                    if (errno==EIO && !LoginUser[0] && child_running(child_pid)) {
+                        if (!pty_eio_since.tv_sec) clock_gettime(CLOCK_MONOTONIC,&pty_eio_since);
+                        pty_wait = true;
+                    }
+                    break;
                 }
             }
             
@@ -569,8 +595,20 @@ void rudicsd(int mfd, int child_pid)
                 // check if no bytes were available
                 if (n<0 && errno==EWOULDBLOCK) continue;
 
-                // the shell side is gone: stop polling the pty
-                if (n<=0) {pty_open = false; break;}
+                if (n<=0) {
+                    // no login yet and /bin/login still running: login is
+                    // resetting the pty (vhangup), so retry it shortly.
+                    // After a login, EIO means the shell has exited.
+                    if (!LoginUser[0] && child_running(child_pid)) {
+                        if (!pty_eio_since.tv_sec) clock_gettime(CLOCK_MONOTONIC,&pty_eio_since);
+                        pty_wait = true;
+                    }
+                    // the shell side is gone: stop polling the pty
+                    else pty_open = false;
+                    break;
+                }
+
+                log_pty_reset(pty_eio_since, pty_reset_logged);
 
                 // add the bytes to the FIFO
                 for (int i=0; i<n; i++) LocToRem.push(buf[i]);
@@ -686,6 +724,32 @@ static void sigchld(int signo)
 {
     (void)signo;
     GotSigchld = 1;
+}
+
+/*------------------------------------------------------------------------*/
+/* true while the login process has not exited (does not reap it)         */
+/*------------------------------------------------------------------------*/
+static bool child_running(pid_t pid)
+{
+    siginfo_t info;
+    info.si_pid = 0;
+    if (waitid(P_PID, pid, &info, WEXITED|WNOHANG|WNOWAIT) < 0) return false;
+    return info.si_pid == 0;
+}
+
+/*------------------------------------------------------------------------*/
+/* once per call, when the pty works again after reading EIO while login  */
+/* reset it, log how long that lasted                                     */
+/*------------------------------------------------------------------------*/
+static void log_pty_reset(struct timespec &since, bool &logged)
+{
+    if (!since.tv_sec) return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    long ms = (now.tv_sec-since.tv_sec)*1000L + (now.tv_nsec-since.tv_nsec)/1000000L;
+    if (!logged) sysmsg("%s: pty reset by login (EIO for %ld ms) - resumed",tty,ms);
+    logged = true;
+    since.tv_sec = since.tv_nsec = 0;
 }
 
 /*------------------------------------------------------------------------*/

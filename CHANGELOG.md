@@ -85,6 +85,17 @@ version numbers yet, so entries are dated.
   timeout.  rudicsd now sends SIGHUP again each second for three seconds,
   then SIGTERM, logging each (`Login 4711 still running 1 s after SIGHUP
   - sending SIGHUP again`).
+- A call no longer loses its login prompt at random.  While /bin/login
+  sets up the terminal it calls `vhangup()` and reopens the pty, and for
+  that moment the pty reads EIO.  rudicsd took that as the shell having
+  gone: it stopped reading the pty and discarded what the client sent, so
+  the client never saw `login:` and login gave up after 60 s (`User:
+  (none) Ended: no login`).  About 3 calls in 100 failed this way on a test
+  machine.  Before anyone has logged in, rudicsd now retries the pty after
+  100 ms while login is still running, keeping the client's bytes queued,
+  and logs it once (`/dev/pts/N: pty reset by login (EIO for 100 ms) -
+  resumed`).  The bug came in with the 2026-12-08 change that stops
+  polling a closed pty.
 
 ## 2026-12-07
 
