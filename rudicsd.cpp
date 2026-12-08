@@ -91,6 +91,14 @@ static void set_end_reason(const char *reason)
     if (!EndReason) EndReason = reason;
 }
 
+// Set by the signal handlers, acted on by the relay loop.  A handler only
+// sets its flag: syslog(), getpwuid() and exit() aren't async-signal-safe, and
+// calling them from a handler can hang or crash rudicsd at disconnect.
+static volatile sig_atomic_t GotSigchld = 0, GotSigalrm = 0, GotSighup = 0;
+
+static void log_child_status(pid_t pid, int status);
+static void handle_pending_signals(pid_t child_pid);
+
 /*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  * $Id: rudicsd.cpp,v 0.3 2006/05/21 17:31:08 swift Exp swift $
  *~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -457,18 +465,38 @@ void rudicsd(int mfd, int child_pid)
     // /bin/login's on exec, which ties this connection to login's own
     // entries in the auth log
     sysmsg("%s: launching %s (pid %d)",tty,logincmd,child_pid);
-   
+
+    // The signals are blocked except while waiting in pselect() and for a
+    // moment at the top of each pass.  One that arrives during the wait ends
+    // it (EINTR); one that arrives while a descriptor is ready stays pending,
+    // because pselect() then returns without delivering it, and is let in at
+    // the top of the next pass.
+    sigset_t blocked, waitmask;
+    sigemptyset(&blocked);
+    sigaddset(&blocked,SIGCHLD); sigaddset(&blocked,SIGALRM); sigaddset(&blocked,SIGHUP);
+    sigprocmask(SIG_BLOCK,&blocked,&waitmask);
+
+    // false once the shell side of the pty is gone (read gives EOF or EIO):
+    // it then stays "readable" for good, so it is no longer polled, and the
+    // loop waits for the SIGCHLD that follows instead of spinning
+    bool pty_open = true;
+
     while (1)
     {
+        sigprocmask(SIG_SETMASK,&waitmask,NULL);
+        sigprocmask(SIG_BLOCK,&blocked,NULL);
+        handle_pending_signals(child_pid);
+
         // initialize the controlling file-descriptor bits
         fd_set rbits,wbits; FD_ZERO(&rbits); FD_ZERO(&wbits);
 
         // these conditionals keep the FIFOs from becoming larger than 1024 bytes
+        if (!pty_open) while (!RemToLoc.empty()) RemToLoc.pop();
         if (!RemToLoc.empty()) FD_SET(mfd,&wbits); else FD_SET(rfd,&rbits);
-        if (!LocToRem.empty()) FD_SET(rfd,&wbits); else FD_SET(mfd,&rbits);
+        if (!LocToRem.empty()) FD_SET(rfd,&wbits); else if (pty_open) FD_SET(mfd,&rbits);
 
         // multiplexed input model
-        switch (select(mfd+1,&rbits,&wbits,NULL,NULL))
+        switch (pselect(mfd+1,&rbits,&wbits,NULL,NULL,&waitmask))
         {
             // exceptional conditions
         case -1:
@@ -541,8 +569,8 @@ void rudicsd(int mfd, int child_pid)
                 // check if no bytes were available
                 if (n<0 && errno==EWOULDBLOCK) continue;
 
-                // check for exceptions
-                if (n<=0) break;
+                // the shell side is gone: stop polling the pty
+                if (n<=0) {pty_open = false; break;}
 
                 // add the bytes to the FIFO
                 for (int i=0; i<n; i++) LocToRem.push(buf[i]);
@@ -576,54 +604,37 @@ SOCKET_READ_ERROR:
            hostaddr, save_ret < 0 ? "Socket error" : "Socket closed",
            save_errno,strerror(save_errno),T,difftime(T,To));
 
-    int shell_pid; 
+    int shell_pid;
     char shell_name[64];
-    int status;
-    int ret_val;
-    
+    int status = 0;
+    pid_t ret_val;
+
+    // The client is gone: hang up the login shell (tcsh runs .logout on
+    // SIGHUP) or, if it can't be found, /bin/login itself, then wait for
+    // /bin/login to exit.
     if((shell_pid = find_child(child_pid, shell_name)) < 0) {
-        sysmsg("Could not find pid for shell from %d", child_pid);
+        sysmsg("Could not find pid for shell from %d - sending SIGHUP to login %d", child_pid, child_pid);
+        kill(child_pid, SIGHUP);
     } else {
         sysmsg("Sending SIGHUP to shell %d (%s)", shell_pid, shell_name);
-
-        // Comment from when we signaled the login, not shell process
-        // As a general note, in response to the SIGHUP, a bash shell will not 
-        // run the .bash_logout script here, while tcsh will run .logout
-      
         if(kill(shell_pid, SIGHUP) < 0) {
-            sysmsg("Error sending sighup to shell pid %d errno (%d) %s",
-                   shell_pid, errno, strerror(errno));
-        } else {
-             // Wait for the child to shutdown
-             errno = 0;
-             ret_val = wait(&status);
-        
-             //     Probably unneeded
-             // In theory, we should never get here.
-             sysmsg("Child %d wait over (0x%x) (%d) errno (%d) %s", 
-                    shell_pid, status, ret_val, errno, strerror(errno));
+            sysmsg("Error sending sighup to shell pid %d errno (%d) %s - sending SIGHUP to login %d",
+                   shell_pid, errno, strerror(errno), child_pid);
+            kill(child_pid, SIGHUP);
         }
     }
 
-    // Signal the login process - should never get here, unless the 
-    // search for the login shell fails
-    sysmsg("Sending sighup to child (login process) pid %d", child_pid);
-    kill(child_pid, SIGHUP);
-   
-    // Wait for the child to shutdown
-    ret_val = wait(&status);
-    
-    // The following code is never executed as the exit(0) in the bottom
-    // of the cleanup() in the SIGCHLD signal handler is executed 
-    // before we return here.  
-    //
-    // This code is left in place for 1) historical reference and 
-    // 2) if for some reason we did get here, the code below would be sensible.
-
-    sysmsg("Child %d wait over (0x%x) (%d)", child_pid, status, ret_val);
-
-    // ignore SIGCHLD signals
-    signal(SIGCHLD,SIG_IGN);
+    // Let the signals in while waiting, so the orphan timer can still end a
+    // shell that ignores the hangup; SIGCHLD only interrupts the wait
+    sigprocmask(SIG_SETMASK,&waitmask,NULL);
+    while ((ret_val = waitpid(child_pid, &status, 0)) < 0 && errno == EINTR) {
+        GotSigchld = 0;
+        handle_pending_signals(child_pid);
+    }
+    if (ret_val < 0)
+        sysmsg("Child %d: waitpid() failed: errno (%d) %s", child_pid, errno, strerror(errno));
+    else
+        log_child_status(ret_val, status);
 
     // shutdown, clean-up and kill the server
     cleanup(0);
@@ -634,9 +645,8 @@ SOCKET_READ_ERROR:
 /*------------------------------------------------------------------------*/
 static void sighup(int signo)
 {
-    // make a syslog entry and crash out
-    set_end_reason("sighup");
-    syserr("WARNING - SIGHUP sent");
+    (void)signo;
+    GotSighup = 1;
 }
 
 /*------------------------------------------------------------------------*/
@@ -644,10 +654,8 @@ static void sighup(int signo)
 /*------------------------------------------------------------------------*/
 static void sigalrm(int signo)
 {
-    // make a syslog entry and crash out
-    set_end_reason("timeout");
-    syserr("WARNING - timeout reached - terminating (orphan?)"
-           "iridium connection.\n");
+    (void)signo;
+    GotSigalrm = 1;
 }
 
 /*------------------------------------------------------------------------*/
@@ -655,26 +663,52 @@ static void sigalrm(int signo)
 /*------------------------------------------------------------------------*/
 static void sigchld(int signo)
 {
-    // clean up after the child committed suicide
-    int status = 0; pid_t pid = wait(&status);
+    (void)signo;
+    GotSigchld = 1;
+}
 
-    // the shell (and so /bin/login) exited: the glider logged out, unless a
-    // hangup already ended the connection
-    set_end_reason("logout");
-
-    if (pid < 0 && errno == ECHILD)
-        sysmsg("Child exited (already reaped after the hangup)");
-    else if (pid < 0)
-        sysmsg("Child exited, but wait() failed: errno (%d) %s", errno, strerror(errno));
-    else if (WIFEXITED(status))
+/*------------------------------------------------------------------------*/
+/* log how the login process ended                                        */
+/*------------------------------------------------------------------------*/
+static void log_child_status(pid_t pid, int status)
+{
+    if (WIFEXITED(status))
         sysmsg("Child %d exited (status %d)", pid, WEXITSTATUS(status));
     else if (WIFSIGNALED(status))
         sysmsg("Child %d killed by %s (%d)", pid, strsignal(WTERMSIG(status)), WTERMSIG(status));
     else
         sysmsg("Child %d ended (wait status 0x%x)", pid, status);
+}
 
-    // shutdown, clean-up and kill the server
-    cleanup(0);
+/*------------------------------------------------------------------------*/
+/* act on the signals the handlers noted; returns only if there were none */
+/* that end the connection                                                */
+/*------------------------------------------------------------------------*/
+static void handle_pending_signals(pid_t child_pid)
+{
+    if (GotSigalrm)
+    {
+        set_end_reason("timeout");
+        syserr("WARNING - timeout reached - terminating (orphan?) iridium connection.");
+    }
+    if (GotSighup)
+    {
+        set_end_reason("sighup");
+        syserr("WARNING - SIGHUP sent");
+    }
+    if (GotSigchld)
+    {
+        GotSigchld = 0;
+        int status = 0;
+        pid_t pid = waitpid(child_pid, &status, WNOHANG);
+        // 0: the child stopped or continued rather than ended
+        if (pid == 0) return;
+        // the shell (and so /bin/login) exited: the glider logged out
+        set_end_reason("logout");
+        if (pid < 0) sysmsg("Child %d: waitpid() failed: errno (%d) %s", child_pid, errno, strerror(errno));
+        else log_child_status(pid, status);
+        cleanup(0);
+    }
 }
 
 /*------------------------------------------------------------------------*/

@@ -47,6 +47,21 @@ version numbers yet, so entries are dated.
 - README: the suggested rsyslog rule no longer has `& stop`, so the
   messages reach /var/log/syslog as well as /var/log/rudics.log.
 
+### Fixed
+
+- The signal handlers (SIGCHLD, SIGALRM, SIGHUP) only set a flag; the
+  relay loop does the logging, `wait` and exit.  They used to call
+  syslog, `wait` and `exit` from the handler, which isn't safe and could
+  hang or crash rudicsd at disconnect.  The signals are blocked except
+  while waiting for input and once per pass of the loop, so none is
+  missed or left waiting behind input that's ready.
+- After the client hangs up, rudicsd waits for /bin/login itself and logs
+  its exit status (`Child 4711 exited (status 0)`).  The SIGCHLD handler
+  used to exit from inside that wait, so the status was never logged.
+  The orphan timer still applies while it waits.
+- When the shell exits, rudicsd stops polling the pty, which then reads as
+  ready for good, instead of spinning until the SIGCHLD arrives.
+
 ## 2026-12-07
 
 ### Fixed
