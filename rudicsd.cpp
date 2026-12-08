@@ -612,9 +612,27 @@ SOCKET_READ_ERROR:
     // The client is gone: hang up the login shell (tcsh runs .logout on
     // SIGHUP) or, if it can't be found, /bin/login itself, then wait for
     // /bin/login to exit.
+    bool reaped = false;
     if((shell_pid = find_child(child_pid, shell_name)) < 0) {
         sysmsg("Could not find pid for shell from %d - sending SIGHUP to login %d", child_pid, child_pid);
         kill(child_pid, SIGHUP);
+        // /bin/login ignores SIGHUP for a moment while it sets up the
+        // terminal, so a hangup in the first milliseconds of a call is lost
+        // and login waits out its own 60 s timeout.  Send it again each
+        // second for a few seconds, then SIGTERM.
+        for (int tries = 1; tries <= 4 && !reaped; tries++) {
+            for (int ms = 0; ms < 1000; ms += 50) {
+                pid_t r = waitpid(child_pid, &status, WNOHANG);
+                if (r == child_pid) { reaped = true; break; }
+                if (r < 0) break;
+                usleep(50000);
+            }
+            if (reaped) break;
+            int sig = tries < 4 ? SIGHUP : SIGTERM;
+            sysmsg("Login %d still running %d s after SIGHUP - sending %s",
+                   child_pid, tries, sig == SIGHUP ? "SIGHUP again" : "SIGTERM");
+            kill(child_pid, sig);
+        }
     } else {
         sysmsg("Sending SIGHUP to shell %d (%s)", shell_pid, shell_name);
         if(kill(shell_pid, SIGHUP) < 0) {
@@ -626,10 +644,13 @@ SOCKET_READ_ERROR:
 
     // Let the signals in while waiting, so the orphan timer can still end a
     // shell that ignores the hangup; SIGCHLD only interrupts the wait
-    sigprocmask(SIG_SETMASK,&waitmask,NULL);
-    while ((ret_val = waitpid(child_pid, &status, 0)) < 0 && errno == EINTR) {
-        GotSigchld = 0;
-        handle_pending_signals(child_pid);
+    if (reaped) ret_val = child_pid;
+    else {
+        sigprocmask(SIG_SETMASK,&waitmask,NULL);
+        while ((ret_val = waitpid(child_pid, &status, 0)) < 0 && errno == EINTR) {
+            GotSigchld = 0;
+            handle_pending_signals(child_pid);
+        }
     }
     if (ret_val < 0)
         sysmsg("Child %d: waitpid() failed: errno (%d) %s", child_pid, errno, strerror(errno));

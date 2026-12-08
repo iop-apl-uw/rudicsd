@@ -73,6 +73,12 @@ version numbers yet, so entries are dated.
   passwords, its own timeout) and `Ended: killed` when a signal ended it.
   Every such ending used to be `logout`, including a login killed by a
   ^C among stray bytes sent to its prompt.
+- A hangup in the first milliseconds of a call now ends /bin/login.
+  Login ignores SIGHUP briefly while it sets up the terminal, so the
+  hangup was lost, and rudicsd and login waited out login's own 60 s
+  timeout.  rudicsd now sends SIGHUP again each second for three seconds,
+  then SIGTERM, logging each (`Login 4711 still running 1 s after SIGHUP
+  - sending SIGHUP again`).
 
 ## 2026-12-07
 
