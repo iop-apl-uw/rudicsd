@@ -38,6 +38,12 @@ version numbers yet, so entries are dated.
   carries the same pid as the rest of the connection's lines, and it
   gives the login process's pid as data (`(pid N)`) for matching login's
   own entries in the auth log.
+- The warnings that end a connection say what happened: `WARNING -
+  received SIGHUP - terminating connection` (was `WARNING - SIGHUP sent`,
+  which read as if rudicsd had sent one) and `WARNING - orphan timer
+  expired after 15 min - terminating connection` (was `WARNING - timeout
+  reached - terminating (orphan?) iridium connection.`), giving the limit
+  in force.
 
 ### Documentation
 
@@ -61,6 +67,12 @@ version numbers yet, so entries are dated.
   The orphan timer still applies while it waits.
 - When the shell exits, rudicsd stops polling the pty, which then reads as
   ready for good, instead of spinning until the SIGCHLD arrives.
+- When /bin/login ends while the client is still connected, the shutdown
+  line says `Ended: logout` only if someone logged in and login exited
+  normally.  It says `Ended: no login` when login gave up first (wrong
+  passwords, its own timeout) and `Ended: killed` when a signal ended it.
+  Every such ending used to be `logout`, including a login killed by a
+  ^C among stray bytes sent to its prompt.
 
 ## 2026-12-07
 

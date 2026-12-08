@@ -689,12 +689,13 @@ static void handle_pending_signals(pid_t child_pid)
     if (GotSigalrm)
     {
         set_end_reason("timeout");
-        syserr("WARNING - timeout reached - terminating (orphan?) iridium connection.");
+        syserr("WARNING - orphan timer expired after %ld min - terminating connection",
+               (long)(RudicsdTimeout/60));
     }
     if (GotSighup)
     {
         set_end_reason("sighup");
-        syserr("WARNING - SIGHUP sent");
+        syserr("WARNING - received SIGHUP - terminating connection");
     }
     if (GotSigchld)
     {
@@ -703,8 +704,13 @@ static void handle_pending_signals(pid_t child_pid)
         pid_t pid = waitpid(child_pid, &status, WNOHANG);
         // 0: the child stopped or continued rather than ended
         if (pid == 0) return;
-        // the shell (and so /bin/login) exited: the glider logged out
-        set_end_reason("logout");
+        // /bin/login ended while the client was still connected: a logout
+        // if someone logged in, "no login" if login gave up first (wrong
+        // passwords, its own timeout), "killed" if a signal ended it (e.g. a
+        // stray ^C among bytes sent to the login prompt)
+        if (!LoginUser[0]) check_login_user();
+        if (pid > 0 && WIFSIGNALED(status)) set_end_reason("killed");
+        else set_end_reason(LoginUser[0] ? "logout" : "no login");
         if (pid < 0) sysmsg("Child %d: waitpid() failed: errno (%d) %s", child_pid, errno, strerror(errno));
         else log_child_status(pid, status);
         cleanup(0);
